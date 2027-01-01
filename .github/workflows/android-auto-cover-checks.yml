@@ -1,0 +1,68 @@
+name: Android Auto cover checks
+on:
+  push:
+    branches: [ci/android-auto-cover-8245]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-auto-cover-8245
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.repository == 'dongfang20101113/android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [build, vehicle-tests, kotlin, lint]
+    name: Android Auto - ${{ matrix.task }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b749a43d44fa99ddac843af09a46c32e819d35e9
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-env
+        with:
+          mock-google-services: "true"
+          cache-disabled: "true"
+          cache-encryption-key: ""
+      - name: Assemble debug builds
+        if: matrix.task == 'build'
+        run: ./gradlew :app:assembleFullDebug :automotive:assembleFullDebug :wear:assembleDebug --continue --console=plain -PnoStrictMode
+      - name: Run vehicle tests
+        if: matrix.task == 'vehicle-tests'
+        run: >-
+          ./gradlew :app:testFullDebugUnitTest
+          --tests 'io.homeassistant.companion.android.vehicle.*'
+          --tests 'io.homeassistant.companion.android.util.vehicle.*'
+          --console=plain
+      - name: Check that both regression tests ran
+        if: always() && matrix.task == 'vehicle-tests'
+        shell: python
+        run: |
+          import os, pathlib, xml.etree.ElementTree as ET
+          root = pathlib.Path("app/build/test-results/testFullDebugUnitTest")
+          suites = [ET.parse(p).getroot() for p in root.glob("TEST-*.xml")]
+          focus = [s for s in suites if s.get("name", "").endswith(".vehicle.EntityGridVehicleScreenTest")]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as log:
+              for group, label in [(suites,"Vehicle tests"),(focus,"EntityGridVehicleScreenTest")]:
+                  totals = {k: sum(int(s.get(k, 0)) for s in group) for k in ("tests","failures","errors","skipped")}
+                  print(label, totals)
+                  print(label, totals, file=log)
+              for suite in focus:
+                  for case in suite.findall("testcase"):
+                      print(case.get("name"))
+                      for failure in case.findall("failure"):
+                          print(failure.text[:2500])
+          if totals["tests"] < 2 or any(totals[k] for k in ("failures","errors","skipped")):
+              raise SystemExit("Expected both cover regression tests to run and pass")
+      - name: Check Kotlin style and Detekt
+        if: matrix.task == 'kotlin'
+        run: ./gradlew :app:ktlintCheck :app:detektMain --continue --console=plain
+      - name: Check Android lint
+        if: matrix.task == 'lint'
+        run: ./gradlew :app:lintFullDebug --continue --console=plain
